@@ -144,6 +144,23 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
   if (largest > kMaxMxfp8Exponent) throw GgufError("non-finite MXFP8 coefficient of " + name);
 }
 
+// The F16 bytes of affine scales and biases in place as the bf16 they are,
+// refusing an f16 value bf16 does not hold (its mantissa is wider) rather
+// than rounding it: the native rows read a scale and a bias as bf16
+// everywhere after (metal/abi/QuantFormat.h), and preparation rounds nothing
+// (model/Bfloat16.hpp). ukisai's Swift-Qwen4 conversion stores them as f16.
+void toBfloat16(std::span<uint8_t> bytes, const std::string &name, const char *what) {
+  for (size_t at = 0; at + 1 < bytes.size(); at += 2) {
+    uint16_t bits;
+    std::memcpy(&bits, bytes.data() + at, 2);
+    __fp16 half;
+    std::memcpy(&half, &bits, 2);
+    const std::optional<uint16_t> held = exactBfloat16(float(half));
+    if (!held) throw GgufError("an F16 " + std::string(what) + " of " + name + " is not exactly a bf16 value");
+    std::memcpy(bytes.data() + at, &*held, 2);
+  }
+}
+
 // Native bytes [column, column + span) of `count` source rows of a quantized
 // safetensors tensor from source row `start` on, back to back, read from its
 // tensors: per native block an affine tensor's scale, bias and codes; an
@@ -174,12 +191,22 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       biases(affine ? perRead * spanBlocks * 2 : 0);
   const std::vector<float> g = tensorScales(rows, start, count, read);
   const uint64_t scalesPerRow = scaleValues(rows.scale);
+  // An affine tensor of f16 scales and biases (ukisai's Swift-Qwen4
+  // conversion) reads as bf16, exactly (toBfloat16).
+  const bool f16Scales = affine && rows.safetensors.scales->dtype == "F16";
+  const bool f16Biases = affine && rows.safetensors.biases->dtype == "F16";
   for (uint64_t row = 0; row < count; row += perRead) {
     const uint64_t at = (start + row) * groups + column / block;
     rows.safetensors.codes->read(at * codes, codeBytes, read);
-    if (scaleBytes) rows.safetensors.scales->read(at * scaleBytes, scales, read);
+    if (scaleBytes) {
+      rows.safetensors.scales->read(at * scaleBytes, scales, read);
+      if (f16Scales) toBfloat16(scales, rows.name + ".scales", "scales");
+    }
     if (id == GGUF_FMT_MXFP8) requireMxfp8Scales(scales, rows.name);
-    if (affine) rows.safetensors.biases->read(at * 2, biases, read);
+    if (affine) {
+      rows.safetensors.biases->read(at * 2, biases, read);
+      if (f16Biases) toBfloat16(biases, rows.name + ".biases", "biases");
+    }
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
@@ -1051,6 +1078,13 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
       rows.order.from != UINT64_MAX ||
       rows.windows != 1 || rows.rows != repack.rows ||
       rows.rowBytes != ggufRowBytes(kQuantFormats[repack.format], repack.columns))
+    return std::nullopt;
+  // An affine tensor's stored planes are its bf16 scale and bias rows as they
+  // are; an f16 tensor's are converted on read (readSafetensorsRows), so it
+  // has none.
+  if (quant_affine_format(id) &&
+      (!rows.safetensors.scales || rows.safetensors.scales->dtype != "BF16" || !rows.safetensors.biases ||
+       rows.safetensors.biases->dtype != "BF16"))
     return std::nullopt;
   const QuantFormat &format = nativeFormat(rows);
   const StoredBlock block = storedBlock(id, format);

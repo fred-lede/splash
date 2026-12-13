@@ -105,10 +105,15 @@ public:
     normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
-  // The shape of a depthwise convolution's weight of `taps` taps a channel:
-  // MLX's [channels, taps, 1] or transformers' [channels, 1, taps], which
-  // hold the same bytes.
-  std::vector<uint64_t> depthwise(uint64_t channels, uint64_t taps) const {
+  // The shape of a depthwise convolution's weight of `taps` taps a channel as
+  // the checkpoint holds it: MLX's [channels, taps, 1] or transformers'
+  // [channels, 1, taps], which hold the same bytes; one of neither takes the
+  // shape of its name's family, which require then names.
+  std::vector<uint64_t> depthwise(const std::string &tensor, uint64_t channels, uint64_t taps) const {
+    const SourceTensor *stored = checkpoint_.find(tensor);
+    if (stored && (stored->shape == std::vector<uint64_t>{channels, taps, 1} ||
+                   stored->shape == std::vector<uint64_t>{channels, 1, taps}))
+      return stored->shape;
     return names_ != ModuleNames::Transformers ? std::vector<uint64_t>{channels, taps, 1}
                                                : std::vector<uint64_t>{channels, 1, taps};
   }
@@ -117,7 +122,7 @@ public:
   // (bfloat16Values): q and k channels, then the value channels grouped by
   // key head.
   void convolution(const std::string &name) {
-    bfloat16Values(name + ".weight", depthwise(geometry_.convolutionDimension, kGdnConvolutionTaps));
+    bfloat16Values(name + ".weight", depthwise(name + ".weight", geometry_.convolutionDimension, kGdnConvolutionTaps));
   }
 
   // The GDN time-step bias of every value head, as bf16 values.
@@ -761,10 +766,10 @@ private:
   // checkpoint holds the module's weight unquantized; a module without a
   // weight is a missing source tensor. MLX's format is the one
   // MLX infers from codes [experts, rows, columns * bits / 32] (U32) and
-  // scales [experts, rows, columns / group size]: bf16 with bf16 biases
-  // (affine), uint8 E8M0 exponents (mxfp4, 4 bits in groups of 32, or mxfp8,
-  // 8 bits in groups of 32) or uint8 E4M3 scales (nvfp4, 4 bits in groups of
-  // 16). Model Optimizer's, compressed-tensors' and transformers'
+  // scales [experts, rows, columns / group size]: bf16 or f16 with biases of
+  // the same (affine), uint8 E8M0 exponents (mxfp4, 4 bits in groups of 32,
+  // or mxfp8, 8 bits in groups of 32) or uint8 E4M3 scales (nvfp4, 4 bits in
+  // groups of 16). Model Optimizer's, compressed-tensors' and transformers'
   // fine-grained FP8 (floatQuantized) is the one their tensor types state;
   // the integers of GPTQ, AWQ, AutoRound and compressed-tensors'
   // pack-quantized (integerQuantized) a zero-point format.
@@ -789,9 +794,10 @@ private:
         codes.shape.back() * 32 % columns)
       throw WeightStoreError("source tensor type or shape does not match: " + module);
     const uint64_t group = columns / scales->shape.back(), bits = codes.shape.back() * 32 / columns;
-    // The mode MLX infers from the scales: bf16 affine's, uint8 nvfp4's in
+    // The mode MLX infers from the scales: bf16 affine's (or f16's, as
+    // ukisai's Swift-Qwen4 conversion stores them), uint8 nvfp4's in
     // groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
-    const bool affine = scales->dtype == "BF16";
+    const bool affine = scales->dtype == "BF16" || scales->dtype == "F16";
     const std::string_view mode = affine                  ? "affine"
                                   : scales->dtype != "U8" ? ""
                                   : group == 16           ? "nvfp4"
@@ -799,11 +805,11 @@ private:
                                                           : "mxfp4";
     uint32_t format = mlxFormat(mode, uint32_t(bits), uint32_t(group));
     if (format == GGUF_FMT_NVFP4) format = nvfp4Form(columns);
-    const SourceTensor *biases = affine ? &require(module + ".biases", {"BF16"}, scales->shape) : nullptr;
+    const SourceTensor *biases = affine ? &require(module + ".biases", {"BF16", "F16"}, scales->shape) : nullptr;
     if (format == GGUF_FMT_COUNT)
       throw WeightStoreError(module + " is " + std::to_string(bits) + "-bit in groups of " + std::to_string(group) +
                              " with " + scales->dtype + " scales; MLX weights load as " +
-                             std::string(kMlxAffineFormats) + " with bf16 scales, or as " +
+                             std::string(kMlxAffineFormats) + " with bf16 or f16 scales, or as " +
                              std::string(kMlxFloatFormats));
     requireWholeBlocks(module, format, columns);
     TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
@@ -1163,7 +1169,7 @@ template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const s
   b.norm(ple + "norm_key", streams);
   b.norm(ple + "norm_query", streams);
   b.norm(ple + "norm_conv", streams);
-  b.floatVector(ple + "conv1d.weight", b.depthwise(streams, g.pleConvolutionTaps));
+  b.floatVector(ple + "conv1d.weight", b.depthwise(ple + "conv1d.weight", streams, g.pleConvolutionTaps));
 }
 
 // Walks every image, each through the walker `make(name, layer, type)` makes,

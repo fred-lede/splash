@@ -849,7 +849,9 @@ ModelDescriptor writeBlockModel(const std::filesystem::path &root, const Layout 
 // An MLX target loads as block images: each quantized module in the format of
 // its tensors, GDN alpha and beta of two formats as F32, bf16 norms and
 // grouped GDN value heads, and streamableWeights plans the bytes it loads. A
-// raw checkpoint, whose convolution mlx-lm has not sanitized, is refused; a
+// raw checkpoint's convolution, in either depthwise shape, loads; affine
+// scales and biases as F16 (ukisai's Swift-Qwen4 conversion) load in their
+// modules' formats, and a scale value bf16 does not hold is refused; a
 // head mlx-lm left unquantized, BF16 or F16, loads under --weights auto, the
 // default, as the Q8_0 rows the reference GGUF quantization of Q8_0 makes of
 // its values, and under original as its values as stored, in its own format;
@@ -896,14 +898,42 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
     require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
             "streamableWeights is not what an MLX block target loads");
 
+    // A raw checkpoint's convolution, in transformers' [channels, 1, taps]
+    // shape under MLX names (ukisai's Swift-Qwen4 conversion), loads as the
+    // MLX shape holds it: the same bytes.
     std::vector<splash::test::SyntheticTensor> raw = splash::test::mlxTargetTensors(target, bitsAndGroup);
     for (splash::test::SyntheticTensor &tensor : raw)
         if (tensor.name.ends_with("conv1d.weight")) tensor.shape = {tensor.shape[0], 1, tensor.shape[1]};
     splash::test::writeSyntheticShard(root / "target" / "model.safetensors", raw);
-    rejects([&] { static_cast<void>(loadModel(backend, root, descriptor)); },
-            "source tensor type or shape does not match: "
-            "language_model.model.layers.0.linear_attn.conv1d.weight",
-            "a raw checkpoint's convolution was accepted");
+    static_cast<void>(loadModel(backend, root, descriptor));
+
+    // The same model's affine scales and biases as F16: they load, every
+    // module keeping its format. A scale value bf16 does not hold (1 + 2^-10)
+    // is refused with the reason.
+    std::vector<splash::test::SyntheticTensor> f16 = splash::test::mlxTargetTensors(target, bitsAndGroup);
+    for (splash::test::SyntheticTensor &tensor : f16)
+        if (tensor.name.ends_with(".scales") || tensor.name.ends_with(".biases")) {
+            uint64_t elements = 1;
+            for (uint64_t dimension : tensor.shape) elements *= dimension;
+            tensor.dtype = "F16";
+            tensor.data.assign(elements * 2, 0);
+            if (tensor.name.ends_with(".scales"))
+                for (uint64_t at = 0; at < tensor.data.size(); at += 2)
+                    tensor.data[at] = 0x00, tensor.data[at + 1] = 0x3C; // f16 1.0
+        }
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", f16);
+    require(segmentFormats(std::get<Qwen3_8Weights>(loadModel(backend, root, descriptor).target)
+                               .layers[1].gateProjection) == std::vector<uint32_t>{format("gate_proj")},
+            "an MLX block target with F16 scales did not load in its modules' formats");
+    std::vector<splash::test::SyntheticTensor> badScale = f16;
+    for (splash::test::SyntheticTensor &tensor : badScale)
+        if (tensor.name.ends_with(".scales")) {
+            tensor.data[0] = 0x01, tensor.data[1] = 0x3C; // f16 1.0009765625
+            break;
+        }
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", badScale);
+    rejects([&] { static_cast<void>(loadModel(backend, root, descriptor)); }, "not exactly a bf16",
+            "an F16 scale bf16 does not hold was accepted");
 
     // The same checkpoint with its attention q and k norms at `value`: nearer
     // the family's mean less 1 (Qwen3.8-27B's 1.491 less 1), its norms are

@@ -1275,6 +1275,93 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
   }
 }
 
+// An MLX affine tensor's scales and biases as F16, as ukisai's Swift-Qwen4
+// conversion stores them: the image its rows build is byte for byte the image
+// the same values as BF16 make, its native rows the bf16 ones mlxNative
+// writes; no planes read as stored, for F16 is not what the kernels read; a
+// scale value bf16 does not hold is refused with the tensor named.
+void checkF16AffineScales(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t rows = QUANT_TILE_ROWS, K = 128, groups = K / 64;
+  const Fmt f = Fmt(quant_affine_format_of(4, 64));
+  const QuantFormat &layout = kQuantFormats[f];
+  std::mt19937 rng(7);
+  std::vector<uint8_t> codes(size_t(rows) * K / 2); // 4-bit codes, as MLX packs a row
+  for (uint8_t &byte : codes) byte = uint8_t(rng());
+  // The scale and bias values of every group, each exactly an f16 and a bf16.
+  const std::vector<float> scaleRow{1.0F, 0.5F}, biasRow{0.0F, -0.5F};
+  const auto flat = [&](const std::vector<float> &row) {
+    std::vector<float> values(size_t(rows) * groups);
+    for (uint32_t r = 0; r < rows; ++r) std::copy(row.begin(), row.end(), values.begin() + size_t(r) * groups);
+    return values;
+  };
+  const auto halves = [&](const std::vector<float> &values, uint16_t (*to)(float)) {
+    std::vector<uint8_t> bytes(values.size() * 2);
+    for (size_t i = 0; i < values.size(); ++i) {
+      const uint16_t bits = to(values[i]);
+      bytes[2 * i] = uint8_t(bits), bytes[2 * i + 1] = uint8_t(bits >> 8);
+    }
+    return bytes;
+  };
+  const std::vector<float> scales = flat(scaleRow), biases = flat(biasRow);
+  const std::vector<splash::test::SyntheticTensor> asBF16{
+      {"m.weight", "U32", {rows, K * 4 / 32}, codes},
+      {"m.scales", "BF16", {rows, groups}, halves(scales, splash::test::floatToBf16)},
+      {"m.biases", "BF16", {rows, groups}, halves(biases, splash::test::floatToBf16)}};
+  std::vector<splash::test::SyntheticTensor> asF16{
+      {"m.weight", "U32", {rows, K * 4 / 32}, codes},
+      {"m.scales", "F16", {rows, groups}, halves(scales, f2h)},
+      {"m.biases", "F16", {rows, groups}, halves(biases, f2h)}};
+  struct Image final {
+    std::vector<uint8_t> contents, native;
+    model::gguf::Repack step;
+    bool stored;
+  };
+  const auto run = [&](const std::string &name, const std::vector<splash::test::SyntheticTensor> &shard) {
+    const auto root = directory / name;
+    splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+    const model::SafetensorsCheckpoint checkpoint(root);
+    const model::SourceTensor &weights = checkpoint.require("m.weight");
+    const model::gguf::TensorRows source{
+        "m", layout.ggml_type, 0, rows, rowBytes(f, K), {}, weights.file,
+        {&weights, &checkpoint.require("m.scales"), &checkpoint.require("m.biases")}};
+    model::gguf::ImageBuilder builder(name + ".bin", 0, 0);
+    model::gguf::Repack planes = builder.planes(f, QUANT_TILE_ROWS, K, "m");
+    planes.sources.push_back(source);
+    const model::gguf::Repack step = planes;
+    builder.repack(std::move(planes));
+    const std::vector<uint8_t> native = mlxNative(f, rows, K, codes, asBF16[1].data, asBF16[2].data);
+    const uint64_t nativeAt = builder.section(native.size());
+    builder.copyAt(nativeAt, source, model::gguf::Conversion::None);
+    const uint64_t valuesAt = builder.section(uint64_t(rows) * K * 4);
+    builder.copyAt(valuesAt, source, model::gguf::Conversion::DequantizeToFloat32);
+    const model::gguf::Image plan = builder.finish();
+    const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, name + "-image");
+    model::writeGgufImage(backend, image, plan);
+    const auto contents = model::contentsOf(image);
+    return Image{std::vector<uint8_t>(contents.begin(), contents.end()),
+                 std::vector<uint8_t>(contents.begin() + nativeAt, contents.begin() + nativeAt + native.size()),
+                 step, model::storedPlanes(step).has_value()};
+  };
+  const Image bf16 = run("bf16", asBF16), f16 = run("f16", asF16);
+  check(bf16.contents == f16.contents, "F16 scales and biases make the image BF16's makes");
+  check(f16.native == mlxNative(f, rows, K, codes, asBF16[1].data, asBF16[2].data),
+        "F16 scales and biases read as the bf16 native rows");
+  check(!f16.stored, "F16 scales and biases have no stored planes");
+  // A scale of 1 + 2^-10: an f16 bf16 does not hold, so its rows refuse it.
+  std::vector<splash::test::SyntheticTensor> bad = asF16;
+  std::vector<float> badScales = scales;
+  badScales[0] = 1.0009765625F;
+  bad[1].data = halves(badScales, f2h);
+  std::string error;
+  try {
+    static_cast<void>(run("bad", bad));
+  } catch (const std::exception &failure) {
+    error = failure.what();
+  }
+  check(error.find("not exactly a bf16") != std::string::npos && error.find("m.scales") != std::string::npos,
+        "an F16 scale bf16 does not hold is refused with its tensor named");
+}
+
 // A block-scaled FP8 tensor as transformers' fine-grained FP8 stores it
 // (Qwen's FP8 releases): F8_E4M3 values [rows, K] beside an F32 or BF16
 // weight_scale_inv [ceil(rows / 128), K / 128], the g of each 128 x 128
@@ -2407,6 +2494,7 @@ int main(int argc, char **argv) {
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
+    guarded("MLX affine F16 scales", [&] { checkF16AffineScales(backend, directory.path()); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });
     guarded("an FP8 PLE table", [&] { checkFloat8Table(backend, directory.path()); });
