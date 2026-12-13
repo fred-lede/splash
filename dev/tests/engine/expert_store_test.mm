@@ -267,8 +267,16 @@ struct ExpertFile {
       repack.sources.push_back({"experts-" + std::to_string(p), kQuantFormats[f].ggml_type, offsets[p], t.rows,
                                 rowBytes(f, t.columns), {}, source.get()});
       if (planes[p][0].empty()) continue;
-      for (size_t plane = 0; plane < 3; ++plane)
-        tensors[p][plane] = {source.get(), "", {}, planeOffsets[p][plane], planes[p][plane].size()};
+      for (size_t plane = 0; plane < 3; ++plane) {
+        // Each plane as the file's header holds it: MLX's codes U32, an
+        // affine's scale and bias bf16, mxfp's scale an E8M0 U8. storedPlanes
+        // takes an affine projection's planes as stored only where its scales
+        // and biases are bf16 (an f16 tensor's are converted on read).
+        const char *dtype = plane == 0   ? "U32"
+                            : plane == 1 ? (quant_affine_format(f) ? "BF16" : "U8")
+                                         : "BF16";
+        tensors[p][plane] = {source.get(), dtype, {}, planeOffsets[p][plane], planes[p][plane].size()};
+      }
       repack.sources.back().safetensors = {&tensors[p][0], &tensors[p][1],
                                            planes[p][2].empty() ? nullptr : &tensors[p][2]};
     }
